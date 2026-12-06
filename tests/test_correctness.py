@@ -126,6 +126,23 @@ class TestCPULutKernel(unittest.TestCase):
                 cos = F.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
                 self.assertGreater(cos, 0.999, f"Low cosine {cos} for nbits={nbits}, shape={(M, N, K, g)}")
 
+    def test_cpu_lut_exact_bitwise_batch_invariance(self):
+        """Guarantees greedy speculative decoding losslessness: M=1 decode == row 0 of M=5 verify bit-for-bit."""
+        torch.manual_seed(65)
+        w = torch.randn((256, 256), dtype=torch.float32) * 0.05
+        bias = torch.randn((256,), dtype=torch.float32) * 0.01
+        for nbits in (1, 2, 3, 4):
+            runner, _ = CPULutLinear.from_float(w, nbits=nbits, group_size=64, bias=bias)
+            x_chain = torch.randn((5, 256), dtype=torch.float32)
+            # Inject large outlier into companion tokens 1..4 to verify row 0 is completely isolated
+            x_chain[1:, 0] *= 10.0
+            y_single = runner(x_chain[:1])[0]
+            y_chain = runner(x_chain)[0]
+            self.assertTrue(
+                torch.equal(y_single, y_chain),
+                f"Expected exact 0.0 bitwise invariance for nbits={nbits}, got max diff {(y_single - y_chain).abs().max().item()}",
+            )
+
     def test_cpu_naive_unpack_exact(self):
         torch.manual_seed(7)
         w = torch.randn((73, 137), dtype=torch.float32) * 0.05
