@@ -512,6 +512,24 @@ EXPORT_API const char* cpu_lut_get_isa() {
 #endif
 }
 
+EXPORT_API void cpu_lut_set_num_threads(int num_threads) {
+#if defined(_OPENMP)
+    if (num_threads > 0) {
+        omp_set_num_threads(num_threads);
+    }
+#else
+    (void)num_threads;
+#endif
+}
+
+EXPORT_API int cpu_lut_get_max_threads() {
+#if defined(_OPENMP)
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+
 /*
  * General Multi-Bit (nbits in {1, 2, 3, 4}) Weight-Stationary T-MAC LUT GEMM/GEMV.
  */

@@ -82,6 +82,12 @@ def _load_lib(auto_build: bool = True) -> ctypes.CDLL:
     lib.cpu_lut_get_isa.argtypes = []
     lib.cpu_lut_get_isa.restype = ctypes.c_char_p
 
+    lib.cpu_lut_set_num_threads.argtypes = [ctypes.c_int]
+    lib.cpu_lut_set_num_threads.restype = None
+
+    lib.cpu_lut_get_max_threads.argtypes = []
+    lib.cpu_lut_get_max_threads.restype = ctypes.c_int
+
     c_f32_p = ctypes.POINTER(ctypes.c_float)
     c_u8_p = ctypes.POINTER(ctypes.c_uint8)
 
@@ -157,6 +163,17 @@ def is_cpu_lut_available() -> bool:
 def get_cpu_lut_isa() -> str:
     lib = _load_lib(auto_build=True)
     return lib.cpu_lut_get_isa().decode("utf-8")
+
+
+def set_cpu_num_threads(num_threads: int) -> None:
+    """Set OpenMP thread count for the C++ LUT kernel (e.g., 1, 2, 4 to mimic edge CPUs)."""
+    lib = _load_lib(auto_build=True)
+    lib.cpu_lut_set_num_threads(int(num_threads))
+
+
+def get_cpu_max_threads() -> int:
+    lib = _load_lib(auto_build=True)
+    return int(lib.cpu_lut_get_max_threads())
 
 
 class CPULutLinear:
