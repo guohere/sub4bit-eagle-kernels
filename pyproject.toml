@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sub4bit-eagle-kernels"
+version = "0.1.0"
+description = "Sub-4-bit (W2A16 & Ternary) fused Triton GPU kernels (GEMM + Split-K) and C++17 AVX2/NEON bit-serial LUT CPU micro-kernels for EAGLE-3 speculative draft layers."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.2",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+gpu = ["triton>=2.2"]
+dev = ["pytest>=7.4"]
+
+[tool.setuptools.packages.find]
+include = ["packing*", "kernels*", "models*", "benchmarks*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
