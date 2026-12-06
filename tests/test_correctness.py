@@ -112,6 +112,20 @@ class TestCPULutKernel(unittest.TestCase):
             self.assertGreater(cos, 0.999, f"Low cosine {cos} for {(M, N, K, g, mode)}")
             self.assertLess(rel_err, 0.035, f"High rel_err {rel_err} for {(M, N, K, g, mode)}")
 
+    def test_cpu_lut_multibit_and_batched_weight_stationary(self):
+        torch.manual_seed(2026)
+        for nbits in (1, 2, 3, 4):
+            for M, N, K, g in [(1, 256, 256, 64), (7, 192, 256, 128), (5, 73, 137, 64)]:
+                w = torch.randn((N, K), dtype=torch.float32) * 0.05
+                bias = torch.randn((N,), dtype=torch.float32) * 0.01
+                runner, w_deq = CPULutLinear.from_float(w, nbits=nbits, group_size=g, bias=bias)
+                x = torch.randn((M, K), dtype=torch.float32)
+                ref = F.linear(x, w_deq, bias)
+                out = runner(x)
+                self.assertEqual(out.shape, ref.shape)
+                cos = F.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+                self.assertGreater(cos, 0.999, f"Low cosine {cos} for nbits={nbits}, shape={(M, N, K, g)}")
+
     def test_cpu_naive_unpack_exact(self):
         torch.manual_seed(7)
         w = torch.randn((73, 137), dtype=torch.float32) * 0.05

@@ -304,6 +304,114 @@ def unfused_w2a16_linear(
     return out.reshape(*orig_shape, packed.out_features)
 
 
+def quantize_and_pack_nbit_cpu_lut(
+    weight: torch.Tensor,
+    nbits: int = 2,
+    group_size: int = 64,
+    ternary: bool = False,
+    n_tile: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, torch.Tensor, int, int]:
+    """Quantize FP32/FP16 weight [N, K] into general b-bit (b in {1,2,3,4}) T-MAC bit-serial LUT format.
+
+    Unified affine representation:
+        w_deq = scale * q + zero,   q in {0, ..., 2^nbits - 1}
+        - nbits == 1: binary q in {0, 1}, scale = 2*alpha, zero = -alpha => {-alpha, +alpha}
+        - ternary=True (requires nbits=2): q in {0, 1, 2}, scale = alpha, zero = -alpha => {-alpha, 0, +alpha}
+        - nbits in {2, 3, 4} (asymmetric): q in {0..2^b - 1}, scale = (max-min)/(2^b-1), zero = min
+
+    Returns:
+        bitserial_q: uint8 [num_n_tiles, num_groups, group_size // 4, nbits, 16]
+        scales_tgn:  float32 [num_n_tiles, num_groups, 32]
+        zeros_tgn:   float32 [num_n_tiles, num_groups, 32]
+        w_dequant:   torch.float32 [N, K] exact dequantized reference weight
+        n_pad:       padded N (multiple of 32)
+        k_pad:       padded K (multiple of group_size)
+    """
+    if nbits not in (1, 2, 3, 4):
+        raise ValueError(f"nbits must be in {{1, 2, 3, 4}}, got {nbits}")
+    if ternary and nbits != 2:
+        raise ValueError("ternary mode uses 2 bit-planes (nbits=2).")
+    if group_size <= 0 or group_size % 4 != 0:
+        raise ValueError(f"group_size must be a positive multiple of 4, got {group_size}")
+
+    n, k = weight.shape
+    w_nk = weight.detach().cpu().to(torch.float32)
+    k_pad = _pad_k_multiple(k, group_size)
+    n_pad = _pad_k_multiple(n, n_tile)
+    num_groups = k_pad // group_size
+    num_n_tiles = n_pad // n_tile
+    subblocks = group_size // 4
+
+    if k_pad != k:
+        w_nk_pad = torch.nn.functional.pad(w_nk, (0, k_pad - k), value=0.0)
+    else:
+        w_nk_pad = w_nk
+
+    w_g = w_nk_pad.view(n, num_groups, group_size)
+
+    if nbits == 1:
+        # 1-bit bipolar {-alpha, +alpha} mapped to q in {0, 1} via w = (2*alpha)*q + (-alpha)
+        alpha = w_g.abs().mean(dim=2)  # [N, num_groups]
+        q_g = (w_g >= 0).to(torch.uint8)
+        scales_ng = (2.0 * alpha)
+        zeros_ng = -alpha
+    elif ternary:
+        alpha = w_g.abs().mean(dim=2)
+        safe_a = torch.where(alpha > 1e-8, alpha, torch.ones_like(alpha))
+        t_g = torch.round(w_g / safe_a[:, :, None]).clamp(-1, 1)
+        t_g = torch.where(alpha[:, :, None] > 1e-8, t_g, torch.zeros_like(t_g))
+        q_g = (t_g + 1).to(torch.uint8)
+        scales_ng = alpha
+        zeros_ng = -alpha
+    else:
+        qmax = float((1 << nbits) - 1)
+        w_min = w_g.amin(dim=2)
+        w_max = w_g.amax(dim=2)
+        scale = (w_max - w_min) / qmax
+        safe_s = torch.where(scale > 1e-8, scale, torch.ones_like(scale))
+        q_g = torch.round((w_g - w_min[:, :, None]) / safe_s[:, :, None]).clamp(0, qmax)
+        q_g = torch.where(scale[:, :, None] > 1e-8, q_g, torch.zeros_like(q_g)).to(torch.uint8)
+        scales_ng = scale
+        zeros_ng = w_min
+
+    # Compute exact dequantized FP32 reference before padding N
+    w_deq_pad = q_g.to(torch.float32) * scales_ng[:, :, None] + zeros_ng[:, :, None]
+    w_dequant = w_deq_pad.view(n, k_pad)[:, :k].contiguous()
+
+    q_nk = q_g.view(n, k_pad).numpy()
+    scales_np = scales_ng.numpy()
+    zeros_np = zeros_ng.numpy()
+
+    if n_pad != n:
+        q_nk = np.pad(q_nk, ((0, n_pad - n), (0, 0)), mode="constant", constant_values=0)
+        scales_np = np.pad(scales_np, ((0, n_pad - n), (0, 0)), mode="constant", constant_values=0.0)
+        zeros_np = np.pad(zeros_np, ((0, n_pad - n), (0, 0)), mode="constant", constant_values=0.0)
+
+    scales_tgn = np.ascontiguousarray(
+        np.transpose(scales_np.reshape(num_n_tiles, n_tile, num_groups), (0, 2, 1)),
+        dtype=np.float32,
+    )
+    zeros_tgn = np.ascontiguousarray(
+        np.transpose(zeros_np.reshape(num_n_tiles, n_tile, num_groups), (0, 2, 1)),
+        dtype=np.float32,
+    )
+
+    # Pack each bit-plane p in 0..nbits-1 into 4-bit nibbles (2 output rows per byte)
+    q_view = q_nk.reshape(num_n_tiles, 2, 16, num_groups, subblocks, 4)
+    planes = []
+    for p in range(nbits):
+        bp = (q_view >> p) & 0x1
+        nib = (bp[..., 0] | (bp[..., 1] << 1) | (bp[..., 2] << 2) | (bp[..., 3] << 3)).astype(np.uint8)
+        byte_p = nib[:, 0, :, :, :] | (nib[:, 1, :, :, :] << 4)  # [tiles, 16, groups, subblocks]
+        planes.append(byte_p)
+
+    stacked = np.stack(planes, axis=-1)  # [tiles, 16, groups, subblocks, nbits]
+    bitserial_q = np.ascontiguousarray(
+        np.transpose(stacked, (0, 2, 3, 4, 1)), dtype=np.uint8
+    )
+    return bitserial_q, scales_tgn, zeros_tgn, w_dequant, n_pad, k_pad
+
+
 def pack_bitserial_for_cpu_lut(
     packed: PackedW2Tensor,
     n_tile: int = 32,

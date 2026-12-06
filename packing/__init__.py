@@ -9,6 +9,7 @@ from .pack_2bit import (
     dequantize_w2a16,
     unfused_w2a16_linear,
     pack_bitserial_for_cpu_lut,
+    quantize_and_pack_nbit_cpu_lut,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "dequantize_w2a16",
     "unfused_w2a16_linear",
     "pack_bitserial_for_cpu_lut",
+    "quantize_and_pack_nbit_cpu_lut",
 ]

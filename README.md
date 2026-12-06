@@ -38,7 +38,8 @@ sub4bit-eagle-kernels/
 ├── models/
 │   └── eagle3_draft_bench.py       # 1-layer EAGLE-3 draft block (fc + GQA + SwiGLU) end-to-end benchmark
 ├── benchmarks/
-│   └── roofline_bench.py           # GPU Roofline / HBM BW % peak + CPU LUT latency & speedup plots
+│   ├── roofline_bench.py           # GPU Roofline / HBM BW % peak + CPU LUT latency & speedup plots
+│   └── cpu_spec_decode_sim.py      # CPU thesis bridge: 1-4 bit scaling, M=1..16 verif, lm_head, ideal vs real speedup
 ├── tests/
 │   └── test_correctness.py         # Bit-packing, odd shapes, uint2/ternary, CPU AVX2 LUT, & GPU Triton tests
 ├── notebooks/
@@ -68,6 +69,16 @@ Measured with `g++ -O3 -std=c++17 -march=native -fopenmp` on canonical **Qwen3-1
 - `M = 4` draft tree step: `19.95 ms` (PyTorch FP32) / `279.29 ms` (unfused unpack) → **`8.23 ms`** (**`2.42×` vs. FP32**, `cos = 0.999864`)
 
 ![CPU Bit-Serial AVX2 LUT Benchmark](results/cpu_lut_benchmark.png)
+
+### CPU-First Speculative Decoding Analysis (Ideal Bandwidth Formula vs. Real Silicon)
+
+Run `python -m benchmarks.cpu_spec_decode_sim --group-size 64 --out-dir results` to measure:
+1. **Multi-bit scaling (`1/2/3/4-bit` AVX2 LUT vs. FP32):** Tracks bit-width down to `2-bit` (`~12.5×` vs. PyTorch FP32) before FP32 group-metadata + fixed OpenMP overhead flatten `1-bit`.
+2. **Non-free CPU verification (`M = 1..16`, weight-stationary batched LUT GEMM):** Weight reuse amortizes DRAM bandwidth at `M = 2..3`, then crosses the CPU compute ceiling (`T(4) ≈ 1.7× T(1)`, `T(8) ≈ 2.4× T(1)`, `T(16) ≈ 5× T(1)`).
+3. **Complete EAGLE-3 draft step (`body + lm_head`):** Shows why EAGLE-3’s reduced `32k` vocabulary + mixed-precision `4-bit` `lm_head` is essential (`94.8 ms` FP32 `152k` → `3.8 ms` mixed `2-bit` body + `4-bit` `32k` head).
+4. **Ideal bandwidth model vs. real CPU speculative speedup:** Because CPU target verification $T_T(K+1)$ is compute-bound for $K \ge 3$, real CPU speedup peaks at small draft lengths (`K = 2`, ~`1.9×`) rather than rising monotonically to `K = 8` (`~3.2×`) as a bandwidth-only formula predicts.
+
+![CPU Thesis Analysis](results/cpu_thesis_analysis.png)
 
 ---
 

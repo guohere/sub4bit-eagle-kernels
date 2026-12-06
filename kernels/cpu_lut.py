@@ -16,6 +16,7 @@ import torch
 from packing.pack_2bit import (
     PackedW2Tensor,
     pack_bitserial_for_cpu_lut,
+    quantize_and_pack_nbit_cpu_lut,
     unpack_uint2_weights,
 )
 
@@ -84,6 +85,23 @@ def _load_lib(auto_build: bool = True) -> ctypes.CDLL:
     c_f32_p = ctypes.POINTER(ctypes.c_float)
     c_u8_p = ctypes.POINTER(ctypes.c_uint8)
 
+    lib.cpu_lut_gemm_nbit.argtypes = [
+        c_f32_p,  # x
+        c_u8_p,   # bitserial_q
+        c_f32_p,  # scales_tgn
+        c_f32_p,  # zeros_tgn
+        c_f32_p,  # bias (nullable)
+        c_f32_p,  # out
+        ctypes.c_int,  # M
+        ctypes.c_int,  # N
+        ctypes.c_int,  # N_pad
+        ctypes.c_int,  # K
+        ctypes.c_int,  # K_pad
+        ctypes.c_int,  # group_size
+        ctypes.c_int,  # nbits
+    ]
+    lib.cpu_lut_gemm_nbit.restype = None
+
     lib.cpu_lut_gemv_w2.argtypes = [
         c_f32_p,  # x
         c_u8_p,   # bitserial_q
@@ -142,7 +160,7 @@ def get_cpu_lut_isa() -> str:
 
 
 class CPULutLinear:
-    """Compiled C++17 AVX2/NEON bit-serial LUT linear runner for a PackedW2Tensor."""
+    """Compiled C++17 AVX2/NEON multi-bit (1/2/3/4-bit) bit-serial LUT linear runner."""
 
     def __init__(
         self,
@@ -155,6 +173,7 @@ class CPULutLinear:
         n_pad: int,
         k_pad: int,
         group_size: int,
+        nbits: int = 2,
     ) -> None:
         self.lib = _load_lib(auto_build=True)
         self.bitserial_q = np.ascontiguousarray(bitserial_q, dtype=np.uint8)
@@ -166,6 +185,7 @@ class CPULutLinear:
         self.n_pad = n_pad
         self.k_pad = k_pad
         self.group_size = group_size
+        self.nbits = nbits
 
         # Cache ctypes pointers to avoid per-call Python overhead
         self._q_ptr = self.bitserial_q.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
@@ -191,18 +211,51 @@ class CPULutLinear:
             n_pad=n_pad,
             k_pad=k_pad,
             group_size=packed.group_size,
+            nbits=2,
         )
+
+    @classmethod
+    def from_float(
+        cls,
+        weight: torch.Tensor,
+        nbits: int = 2,
+        group_size: int = 64,
+        ternary: bool = False,
+        bias: Optional[torch.Tensor] = None,
+    ) -> tuple["CPULutLinear", torch.Tensor]:
+        """Quantize float weight [N, K] into b-bit (1/2/3/4) LUT runner and return (runner, w_dequant)."""
+        bitserial_q, scales_tgn, zeros_tgn, w_deq, n_pad, k_pad = quantize_and_pack_nbit_cpu_lut(
+            weight, nbits=nbits, group_size=group_size, ternary=ternary
+        )
+        bias_np = bias.detach().cpu().to(torch.float32).numpy() if bias is not None else None
+        runner = cls(
+            bitserial_q=bitserial_q,
+            scales_tgn=scales_tgn,
+            zeros_tgn=zeros_tgn,
+            bias=bias_np,
+            in_features=weight.shape[1],
+            out_features=weight.shape[0],
+            n_pad=n_pad,
+            k_pad=k_pad,
+            group_size=group_size,
+            nbits=nbits,
+        )
+        return runner, w_deq
 
     @property
     def nbytes(self) -> int:
         return self.bitserial_q.nbytes + self.scales_tgn.nbytes + self.zeros_tgn.nbytes
+
+    @property
+    def effective_bpw(self) -> float:
+        return (self.nbytes * 8.0) / (self.in_features * self.out_features)
 
     def forward_numpy(self, x_np: np.ndarray) -> np.ndarray:
         orig_shape = x_np.shape[:-1]
         x_2d = np.ascontiguousarray(x_np.reshape(-1, self.in_features), dtype=np.float32)
         m = x_2d.shape[0]
         out = np.empty((m, self.out_features), dtype=np.float32)
-        self.lib.cpu_lut_gemv_w2(
+        self.lib.cpu_lut_gemm_nbit(
             x_2d.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             self._q_ptr,
             self._s_ptr,
@@ -215,12 +268,41 @@ class CPULutLinear:
             self.in_features,
             self.k_pad,
             self.group_size,
+            self.nbits,
         )
         return out.reshape(*orig_shape, self.out_features)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         out_np = self.forward_numpy(x.detach().cpu().to(torch.float32).numpy())
         return torch.from_numpy(out_np).to(dtype=x.dtype, device=x.device)
+
+
+class CPUNBitLinear(torch.nn.Module):
+    """Drop-in nn.Module for mixed-precision CPU inference at nbits in {1, 2, 3, 4}."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        nbits: int = 2,
+        group_size: int = 64,
+        ternary: bool = False,
+        bias: Optional[torch.Tensor] = None,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(weight.shape[1])
+        self.out_features = int(weight.shape[0])
+        self.nbits = nbits
+        self.group_size = group_size
+        self.runner, _ = CPULutLinear.from_float(
+            weight, nbits=nbits, group_size=group_size, ternary=ternary, bias=bias
+        )
+
+    @property
+    def nbytes(self) -> int:
+        return self.runner.nbytes
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.runner(x)
 
 
 def prepare_naive_unpack_weights(packed: PackedW2Tensor):
